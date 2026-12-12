@@ -228,7 +228,7 @@ export class TrpcService {
       const blocked = Boolean(stop);
       if (blocked) delay = Math.max(delay, 300);
       const reason = status === 429 ? 'limited' : blocked ? 'verification' :
-        typeof code === 'string' && Object.hasOwn(linkReasons, code) ? code : 'failed';
+        typeof code === 'string' && Object.prototype.hasOwnProperty.call(linkReasons, code) ? code : 'failed';
       await links.save(article, 'weread', null, reason);
       throw stop ?? new TRPCError({ code: 'PRECONDITION_FAILED', message: linkReasons[reason] });
     } finally {
