@@ -20,8 +20,8 @@ export class FeedsController {
 
   @Get('/article/:id/original')
   async getOriginalArticle(@Param('id') id: string, @Response() res: Res) {
-    const url = await this.feedsService.getOriginalUrl(id);
     res.setHeader('Cache-Control', 'no-store');
+    const url = await this.feedsService.getOriginalUrl(id);
     res.redirect(302, url);
   }
 

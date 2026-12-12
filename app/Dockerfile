@@ -14,6 +14,7 @@ RUN cd /app && pnpm exec prisma generate
 RUN cd /app-sqlite && rm -rf ./prisma && mv prisma-sqlite prisma && pnpm exec prisma generate
 FROM base AS app-sqlite
 COPY --from=build /app-sqlite /app
+COPY --from=build /usr/src/app/weekly /app/weekly
 WORKDIR /app
 EXPOSE 4000
 ENV NODE_ENV=production HOST="0.0.0.0" SERVER_ORIGIN_URL="" MAX_REQUEST_PER_MINUTE=60 AUTH_CODE="" DATABASE_URL="file:../data/wewe-rss.db" DATABASE_TYPE="sqlite"

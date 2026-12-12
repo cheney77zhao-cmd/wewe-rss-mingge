@@ -1,7 +1,7 @@
 import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '@server/prisma/prisma.service';
 import { Cron } from '@nestjs/schedule';
-import { TrpcService } from '@server/trpc/trpc.service';
+import { TrpcService, isReadingStop } from '@server/trpc/trpc.service';
 import { feedMimeTypeMap, feedTypes } from '@server/constants';
 import { ConfigService } from '@nestjs/config';
 import { Article, Feed as FeedInfo } from '@prisma/client';
@@ -13,6 +13,8 @@ import { minify } from 'html-minifier';
 import { LRUCache } from 'lru-cache';
 import pMap from '@cjs-exporter/p-map';
 import { articleUrl, isWeReadReference } from './article-url';
+import { OriginalLinks, originalLinksPaused } from './original-links';
+import { TRPCError } from '@trpc/server';
 
 console.log('CRON_EXPRESSION: ', process.env.CRON_EXPRESSION);
 
@@ -22,38 +24,26 @@ const mpCache = new LRUCache<string, string>({
 
 @Injectable()
 export class FeedsService {
-  private readonly originalUrls = new LRUCache<string, string>({ max: 5000 });
-  private readonly resolvingUrls = new Map<string, Promise<string>>();
-
-  async getOriginalUrl(id: string): Promise<string> {
+  async getOriginalUrl(id: string, resolve = true): Promise<string> {
     const article = await this.prismaService.article.findUnique({ where: { id } });
     if (!article) throw new HttpException('文章不存在', HttpStatus.NOT_FOUND);
+    const links = new OriginalLinks(this.prismaService);
+    const entry = (await links.read([article])).get(id);
+    if (entry?.url) return entry.url;
     if (!isWeReadReference(id)) return articleUrl(id);
-    const cached = this.originalUrls.get(id);
-    if (cached) return cached;
-    const pending = this.resolvingUrls.get(id);
-    if (pending) return pending;
-    if (this.resolvingUrls.size >= 10) {
-      throw new HttpException('正在解析其他文章，请稍后重试', HttpStatus.TOO_MANY_REQUESTS);
+    if (resolve && !originalLinksPaused()) {
+      try {
+        return await this.trpcService.resolveOriginalLink(article);
+      } catch (error) {
+        if (!(error instanceof TRPCError)) throw error;
+        throw new HttpException(error.message, error.code === 'TOO_MANY_REQUESTS' ?
+          HttpStatus.TOO_MANY_REQUESTS : HttpStatus.SERVICE_UNAVAILABLE);
+      }
     }
-    const task = this.trpcService.getOriginalArticleUrl(article.mpId, id)
-      .then((url) => {
-        const target = new URL(url);
-        if (target.protocol !== 'https:' || target.hostname !== 'mp.weixin.qq.com' ||
-            target.port || target.username || target.password ||
-            !(target.pathname === '/s' || target.pathname.startsWith('/s/'))) {
-          throw new Error('Invalid article URL');
-        }
-        this.originalUrls.set(id, url);
-        return url;
-      })
-      .catch(() => {
-        throw new HttpException('暂时无法解析原文链接，请检查读书账号状态或稍后再试', HttpStatus.SERVICE_UNAVAILABLE);
-      })
-      .finally(() => this.resolvingUrls.delete(id));
-    this.resolvingUrls.set(id, task);
-    return task;
+    const { originalLinkStatus } = links.describe(article, entry);
+    throw new HttpException(originalLinkStatus ?? '原文链接暂不可用', HttpStatus.SERVICE_UNAVAILABLE);
   }
+
   private readonly logger = new Logger(this.constructor.name);
 
   private request: Got;
@@ -64,8 +54,7 @@ export class FeedsService {
   ) {
     this.request = got.extend({
       retry: {
-        limit: 3,
-        methods: ['GET'],
+        limit: 0,
       },
       timeout: 8 * 1e3,
       headers: {
@@ -87,6 +76,11 @@ export class FeedsService {
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.4951.64 Safari/537.36',
       },
       hooks: {
+        beforeRedirect: [options => {
+          if (options.url.origin !== 'https://mp.weixin.qq.com') {
+            throw new Error('Unsupported WeChat article redirect');
+          }
+        }],
         beforeRetry: [
           async (options, error, retryCount) => {
             this.logger.warn(`retrying ${options.url}...`);
@@ -104,6 +98,7 @@ export class FeedsService {
     timeZone: 'Asia/Shanghai',
   })
   async handleUpdateFeedsCron() {
+    if (originalLinksPaused()) return;
     this.logger.debug('Called handleUpdateFeedsCron');
 
     const feeds = await this.prismaService.feed.findMany({
@@ -125,7 +120,8 @@ export class FeedsService {
           setTimeout(resolve, updateDelayTime * 1e3),
         );
       } catch (err) {
-        this.logger.error('handleUpdateFeedsCron error', err);
+        this.logger.warn('Scheduled subscription refresh did not succeed');
+        if (isReadingStop(err) || originalLinksPaused()) break;
       } finally {
         // wait 30s for next feed
         await new Promise((resolve) => setTimeout(resolve, 30 * 1e3));
@@ -172,7 +168,9 @@ export class FeedsService {
     if (content) {
       return content;
     }
-    const url = isWeReadReference(id) ? await this.getOriginalUrl(id) : articleUrl(id);
+    if (originalLinksPaused()) return '';
+    const url = await this.getOriginalUrl(id, false).catch(() => null);
+    if (!url) return '';
     content = await this.getHtmlByUrl(url).catch((e) => {
       this.logger.error(`getHtmlByUrl(${url}) error: ${e.message}`);
 
@@ -229,9 +227,10 @@ export class FeedsService {
 
     const showAuthor = feedInfo.id === 'all';
 
+    const originalLinks = await new OriginalLinks(this.prismaService).read(articles);
     const mapper = async (item) => {
       const { title, id, publishTime, picUrl, mpId } = item;
-      const link = articleUrl(id, originUrl);
+      const link = originalLinks.get(id)?.url ?? articleUrl(id, originUrl);
 
       const mpName = feeds.find((item) => item.id === mpId)?.mpName || '-';
       const published = new Date(publishTime * 1e3);
@@ -245,7 +244,7 @@ export class FeedsService {
         id,
         title,
         link: link,
-        guid: link,
+        guid: articleUrl(id, originUrl),
         content,
         date: published,
         image: picUrl,
@@ -253,7 +252,7 @@ export class FeedsService {
       });
     };
 
-    await pMap(articles, mapper, { concurrency: 2, stopOnError: false });
+    await pMap(articles, mapper, { concurrency: enableFullText ? 1 : 2, stopOnError: false });
 
     return feed;
   }

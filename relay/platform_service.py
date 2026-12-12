@@ -17,12 +17,15 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from article_identity import ArticleIdentityError, resolve_article_identity
 from weread_client import (
-    AuthExpiredError, ArticleValidationError, Credentials, QRDeclinedError, QRExpiredError,
+    AuthExpiredError, ArticleResponseError, ArticleValidationError, Credentials, QRDeclinedError, QRExpiredError,
     RiskControlError, WeReadClient, WeReadError,
 )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("wewe-platform-local")
+
+
+class RelayBusy(RuntimeError): pass
 
 
 class Store:
@@ -185,22 +188,27 @@ class Application:
         if xid and xid != credentials.vid: raise PermissionError("账号与登录令牌不匹配")
         return token, credentials, row
 
+    def _article_request(self, headers, mp_id, page=1, **options):
+        if not self.article_lock.acquire(timeout=1):
+            raise RelayBusy("微信读书中转正在处理另一项读取，暂未发起上游请求")
+        try:
+            return self._articles(headers, mp_id, page, **options)
+        finally:
+            self.article_lock.release()
+
     def articles(self, headers, mp_id: str, page: int) -> list[dict]:
-        # Serialize checking state, fetching and persisting credentials. Frontend
-        # retries must see the cooldown installed by the first failed request.
-        with self.article_lock:
-            return self._articles(headers, mp_id, page)
+        return self._article_request(headers, mp_id, page)
 
     def article_url(self, headers, mp_id: str, article_id: str) -> dict:
-        with self.article_lock:
-            return self._articles(headers, mp_id, 1, article_id=article_id)
+        return self._article_request(headers, mp_id, article_id=article_id)
 
     def article_content(self, headers, mp_id: str, article_id: str) -> dict:
-        with self.article_lock:
-            return self._articles(headers, mp_id, 1, article_id=article_id, include_content=True)
+        return self._article_request(headers, mp_id, article_id=article_id, include_content=True)
 
     def _articles(self, headers, mp_id: str, page: int, article_id=None, include_content=False):
         token, credentials, row = self.authenticate(headers)
+        if Path("/data/original-link-resolution.paused").exists():
+            raise RiskControlError("微信读书采集已暂停，已保存的原文链接仍可使用")
         now = int(time.time())
         if int(row["blocked_until"]) > now:
             wait_minutes = max(1, (int(row["blocked_until"]) - now + 59) // 60)
@@ -217,7 +225,9 @@ class Application:
             try:
                 items, credentials = fetch(credentials)
             except AuthExpiredError:
-                # Web credentials must be renewed on the web channel, once only.
+                if headers.get("X-WeWe-Read-Mode") == "strict":
+                    raise
+                # Legacy callers retain their original one-attempt renewal behavior.
                 credentials = self.client.renew_web(credentials)
                 self.store.update_credentials(token, credentials)
                 items, credentials = fetch(credentials)
@@ -230,12 +240,12 @@ class Application:
             self.store.fail_feed(token, mp_id, 'validation', message, self.risk_block_seconds)
             raise ArticleValidationError(message) from exc
         except AuthExpiredError as exc:
-            message = "微信读书登录状态已失效，续期未成功，请重新扫码"
+            message = "微信读书登录状态已失效，请在原入口确认后再继续"
             self.store.fail_feed(token, mp_id, 'auth', message, 300)
             raise AuthExpiredError(message) from exc
         if article_id is not None:
             return items if include_content else {"url": items}
-        return [{"id": item.article_id, "title": item.title, "picUrl": item.pic_url, "publishTime": item.publish_time} for item in items]
+        return [{"id": item.article_id, "title": item.title, "picUrl": item.pic_url, "publishTime": item.publish_time, **({"originalUrl": item.original_url} if item.original_url else {})} for item in items]
 
     def url_to_mp(self, headers, url: str) -> list[dict]:
         self.authenticate(headers)
@@ -285,6 +295,10 @@ class Handler(BaseHTTPRequestHandler):
         except AuthExpiredError as exc: self.send_json(401, {"message": str(exc), "code": "AUTH_EXPIRED"})
         except ArticleValidationError as exc: self.send_json(422, {"message": str(exc), "code": "ARTICLE_VALIDATION_FAILED"})
         except RiskControlError as exc: self.send_json(429, {"message": str(exc)})
+        except RelayBusy as exc: self.send_json(409, {"message": str(exc), "code": "RELAY_BUSY"})
+        except ArticleResponseError as exc:
+            LOG.info("article response rejected: %s", exc.code)
+            self.send_json(400, {"message": str(exc), "code": exc.code})
         except (WeReadError, ArticleIdentityError, ValueError) as exc: self.send_json(400, {"message": str(exc)})
         except Exception:
             LOG.exception("GET request failed: %s", path); self.send_json(500, {"message": "本地中转服务异常"})

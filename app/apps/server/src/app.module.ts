@@ -1,3 +1,4 @@
+import { ArticleTasksController } from './article-tasks.controller';
 import { Module } from '@nestjs/common';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -33,7 +34,7 @@ import { FeedsModule } from './feeds/feeds.module';
       },
     }),
   ],
-  controllers: [AppController],
+  controllers: [AppController, ArticleTasksController],
   providers: [AppService],
 })
 export class AppModule {}

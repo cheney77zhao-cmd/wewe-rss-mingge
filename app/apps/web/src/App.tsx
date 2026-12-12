@@ -15,6 +15,7 @@ function App() {
             <Route path="/" element={<BaseLayout />}>
               <Route index element={<Feeds />} />
               <Route path="/feeds/:id?" element={<Feeds />} />
+              <Route path="/tasks" element={<div />} />
               <Route path="/accounts" element={<Accounts />} />
               <Route path="/login" element={<Login />} />
             </Route>

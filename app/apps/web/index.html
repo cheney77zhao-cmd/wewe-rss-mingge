@@ -1,19 +1,21 @@
-<!doctype html>
-<html lang="en">
+<!doctype html>
+<html lang="en">
   <head>
-    <meta name="referrer" content="no-referrer" />
-    <meta charset="UTF-8" />
-    <link rel="icon" href="{{ iconUrl }}" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WeWe RSS</title>
-    <meta name="description" content="更好的公众号订阅方式" />
-  </head>
-  <body>
-    <div id="root"></div>
-    <script>
-      window.__WEWE_RSS_SERVER_ORIGIN_URL__ = '{{ weweRssServerOriginUrl }}';
-      window.__WEWE_RSS_ENABLED_AUTH_CODE__ = '{{ enabledAuthCode }}';
-    </script>
-    <script type="module" src="/src/main.tsx"></script>
-  </body>
-</html>
+    <meta name="referrer" content="no-referrer" />
+    <meta charset="UTF-8" />
+    <link rel="icon" href="{{ iconUrl }}" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WeWe RSS</title>
+    <meta name="description" content="更好的公众号订阅方式" />
+    <link rel="stylesheet" href="/dash/assets/article-tasks.css" />
+    <script defer src="/dash/assets/article-tasks.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      window.__WEWE_RSS_SERVER_ORIGIN_URL__ = '{{ weweRssServerOriginUrl }}';
+      window.__WEWE_RSS_ENABLED_AUTH_CODE__ = '{{ enabledAuthCode }}';
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

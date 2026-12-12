@@ -113,6 +113,39 @@ class ErrorHandlingTests(unittest.TestCase):
         self.assertEqual(len(errors), 4)
         self.assertEqual(self.client.web_articles.call_count, 1)
 
+    def test_managed_expiry_stops_without_renewal(self):
+        headers = {**self.headers, 'X-WeWe-Read-Mode': 'strict'}
+        self.client.web_article_url.side_effect = AuthExpiredError('expired')
+        for _ in range(2):
+            with self.assertRaises(AuthExpiredError):
+                self.app.article_content(headers, 'MP_WXS_1', 'WR' + 'a'*70)
+        self.assertEqual(self.client.web_article_url.call_count, 1)
+        self.client.renew_web.assert_not_called()
+
+    def test_busy_gate_rejects_competing_article_operations(self):
+        lock = Mock()
+        lock.acquire.return_value = False
+        self.app.article_lock = lock
+        for action in (lambda: self.app.articles(self.headers, 'MP_WXS_1', 1),
+                       lambda: self.app.article_url(self.headers, 'MP_WXS_1', 'WR'+'a'*70),
+                       lambda: self.app.article_content(self.headers, 'MP_WXS_1', 'WR'+'a'*70)):
+            with self.assertRaises(service.RelayBusy):
+                action()
+        self.client.web_articles.assert_not_called()
+        self.client.web_article_url.assert_not_called()
+        lock.release.assert_not_called()
+
+    def test_access_pages_return_specific_protection(self):
+        for text, error in [('操作过于频繁', RiskControlError), ('请进行验证', ArticleValidationError)]:
+            response = Mock(status_code=200, text='<html><body>'+text+'</body></html>')
+            response.json.side_effect = ValueError()
+            client = WeReadClient(min_interval=0)
+            with patch('weread_client.requests.Session') as session:
+                session.return_value.get.return_value = response
+                with self.assertRaises(error):
+                    client.web_article_url(self.credentials, 'MP_WXS_1', 'WR'+'a'*70, include_content=True)
+                self.assertFalse(session.return_value.get.call_args.kwargs['allow_redirects'])
+
     def test_error_http_responses_are_distinct(self):
         for error, status in [(ArticleValidationError('validation'), 422),
                               (AuthExpiredError('auth'), 401), (RiskControlError('rate'), 429)]:

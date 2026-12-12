@@ -19,16 +19,29 @@ jobs:
           node-version: '24'
       - run: pip install -r relay/requirements.txt
       - run: python scripts/test_relay.py
+      - run: python archive/test_tasks.py
       - run: node app/tests/article-url-regression.cjs
       - run: python scripts/check_public.py
       - run: python init_env.py
       - run: docker compose config --quiet
       - run: docker compose build
       - run: docker compose up -d --wait --wait-timeout 120
+      - name: Check weekly worker
+        run: docker compose exec -T -e WEEKLY_TEST_CORE_ROOT=/app/weekly wewe-rss node - < app/tests/weekly-recovery.cjs
       - name: Check startup
         run: |
           curl --retry 15 --retry-delay 3 --retry-connrefused --retry-all-errors --max-time 5 -fsSL http://127.0.0.1:8088/dash -o /tmp/dashboard.html
           grep -q '<html' /tmp/dashboard.html
+      - name: Check task page and authentication
+        run: |
+          curl --max-time 10 -fsS http://127.0.0.1:8088/dash/tasks -o /tmp/tasks.html
+          grep -q 'article-tasks.js' /tmp/tasks.html
+          for asset in article-tasks.js article-tasks.css; do
+            curl --max-time 10 -fsS "http://127.0.0.1:8088/dash/assets/$asset" -o "/tmp/$asset"
+            test -s "/tmp/$asset"
+          done
+          code="$(curl --max-time 10 -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/api/article-tasks)"
+          test "$code" = 401
       - if: failure()
         run: docker compose logs --no-color --tail 80
       - if: always()

@@ -13,6 +13,9 @@ from typing import Any
 from urllib.parse import quote, urlsplit, parse_qs
 
 import requests
+from bs4 import BeautifulSoup
+
+from article_identity import ArticleIdentityError, _decode_biz
 
 WEREAD_BASE = "https://i.weread.qq.com"
 WX_APPID = "wxab9b71ad2b90ff34"
@@ -30,6 +33,22 @@ class QRDeclinedError(WeReadError): pass
 class AuthExpiredError(WeReadError): pass
 class RiskControlError(WeReadError): pass
 class ArticleValidationError(WeReadError): pass
+
+
+class ArticleResponseError(WeReadError):
+    messages = {
+        "UPSTREAM_CONTENT_SHAPE": "微信读书正文响应没有受支持的 HTML 字段",
+        "UPSTREAM_BODY_EMPTY": "微信读书正文响应为空",
+        "ARTICLE_BODY_MISSING": "微信读书页面没有可识别的正文内容",
+        "ARTICLE_BODY_WITHOUT_OFFICIAL_URL": "页面有待核验正文，但未识别出可验证的微信原文链接",
+        "MISSING_ORIGINAL_URL": "文章页面未提供可验证的微信原文链接，未生成替代链接",
+        "ARTICLE_ACCOUNT_MISMATCH": "官方原文链接的公众号编号与订阅不匹配",
+        "ARTICLE_ACCOUNT_UNVERIFIED": "官方原文链接的公众号编号无法核验",
+    }
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(self.messages[code])
 
 
 def original_url_from_html(source: str) -> str:
@@ -63,7 +82,60 @@ def original_url_from_html(source: str) -> str:
         query = parse_qs(url.query)
         if url.path == '/s' and all(query.get(k) for k in ('__biz', 'mid', 'idx', 'sn')):
             return candidate
-    raise WeReadError('文章页面未提供可验证的微信原文链接，未生成替代链接')
+    raise ArticleResponseError("MISSING_ORIGINAL_URL")
+
+
+def has_article_body(source: str) -> bool:
+    """Identify a candidate only; a body selector alone does not prove article identity."""
+    page = BeautifulSoup(source, "html.parser")
+    body = page.select_one("#js_content,.rich_media_content")
+    if body is not None:
+        for element in body.select("script,style,noscript,iframe,object,embed,form"):
+            element.decompose()
+        if len(body.get_text(" ", strip=True)) >= 30:
+            return True
+        if any(str(img.get("data-src") or img.get("src") or "").startswith("https://")
+               for img in body.select("img")):
+            return True
+    # The existing exporters already support this source representation.
+    match = re.search(r"content_noencode:\s*'((?:\\.|[^'\\])*)'", source)
+    return bool(match and len(html.unescape(match[1]).strip()) >= 30)
+
+
+def assert_article_account(url: str, book_id: str) -> None:
+    """Check the publisher when the accepted page metadata carries its public account ID."""
+    biz = parse_qs(urlsplit(url).query).get("__biz")
+    if not biz:
+        return
+    try:
+        account = "MP_WXS_" + _decode_biz(biz[0])
+    except ArticleIdentityError as exc:
+        raise ArticleResponseError("ARTICLE_ACCOUNT_UNVERIFIED") from exc
+    if len(biz) != 1 or account != book_id:
+        raise ArticleResponseError("ARTICLE_ACCOUNT_MISMATCH")
+
+
+def subscription_original_url(info: dict, reference: str, book_id: str) -> str:
+    # Only consider an explicit original URL on this article's own publisher metadata.
+    for key in ('original_url', 'originalUrl'):
+        raw = info.get(key)
+        if not isinstance(raw, str) or len(raw) > 4096:
+            continue
+        candidate = html.unescape(raw.strip())
+        try:
+            url = urlsplit(candidate)
+            if not candidate.startswith('https://mp.weixin.qq.com/') or url.port or url.netloc != 'mp.weixin.qq.com':
+                continue
+            token = re.fullmatch(r'/s/([A-Za-z0-9_-]{22})', url.path)
+            if token and token.group(1) == reference:
+                return candidate
+            query = parse_qs(url.query)
+            if url.path == '/s' and all(len(query.get(key, [])) == 1 for key in ('__biz', 'mid', 'idx', 'sn')):
+                assert_article_account(candidate, book_id)
+                return candidate
+        except (ValueError, ArticleResponseError):
+            continue
+    return ''
 
 
 def wechat_article_id(review_id: str) -> str:
@@ -110,6 +182,7 @@ class Article:
     title: str
     pic_url: str
     publish_time: int
+    original_url: str = ''
 
 
 def _payload_error(payload: dict[str, Any]) -> tuple[int, str]:
@@ -302,7 +375,7 @@ class WeReadClient:
         return credentials
 
     @staticmethod
-    def _parse_articles(payload: dict[str, Any]) -> list[Article]:
+    def _parse_articles(payload: dict[str, Any], book_id: str = '') -> list[Article]:
         result: list[Article] = []
         entries = payload.get("data") or payload.get("reviews") or payload.get("articles") or payload.get("chapters") or []
         for entry in entries if isinstance(entries, list) else []:
@@ -316,7 +389,9 @@ class WeReadClient:
                 info = item.get("mpInfo") if isinstance(item.get("mpInfo"), dict) else {}
                 article_id = str(item.get("reviewId") or ""); title = str(item.get("title") or info.get("title") or "")
                 if article_id and title:
-                    result.append(Article(wechat_article_id(article_id), title, str(info.get("pic_url") or info.get("picUrl") or ""), int(info.get("time") or item.get("createTime") or review.get("createTime") or 0)))
+                    reference = wechat_article_id(article_id)
+                    original = subscription_original_url(info, reference, book_id)
+                    result.append(Article(reference, title, str(info.get("pic_url") or info.get("picUrl") or ""), int(info.get("time") or item.get("createTime") or review.get("createTime") or 0), original))
         result.sort(key=lambda item: item.publish_time, reverse=True)
         return result
 
@@ -334,11 +409,12 @@ class WeReadClient:
         response = session.get(
             "https://weread.qq.com/web/mp/articles",
             params={"bookId": book_id, "offset": max(0, (page - 1) * count), "count": count},
-            headers=headers, timeout=self.timeout,
+            headers=headers, timeout=self.timeout, allow_redirects=False,
         )
         if response.status_code == 401: raise AuthExpiredError("网页版登录状态已失效")
-        if response.status_code == 403: raise ArticleValidationError("微信读书拒绝本次文章访问: 403")
+        if response.status_code in (403, 422): raise ArticleValidationError("微信读书拒绝本次文章访问")
         if response.status_code == 429: raise RiskControlError("微信读书网页版请求过于频繁")
+        if response.status_code != 200: raise WeReadError(f"原文解析上游响应异常: {response.status_code}")
         payload = self._json(response, "网页版文章列表"); code, message = _payload_error(payload)
         if code == -2012: raise AuthExpiredError(f"网页版登录状态已失效: {message}")
         if code in {-2041, -2010}: raise ArticleValidationError(f"微信读书文章验证未通过: {code}")
@@ -346,7 +422,7 @@ class WeReadClient:
         credentials.cookies = requests.utils.dict_from_cookiejar(session.cookies)
         credentials.wrTicket = str(response.headers.get("x-wr-ticket") or credentials.wrTicket)
         credentials.wrPa = str(response.headers.get("x-wrpa-0") or credentials.wrPa)
-        return self._parse_articles(payload), credentials
+        return self._parse_articles(payload, book_id), credentials
 
     def web_article_url(self, credentials: Credentials, book_id: str, article_id: str, include_content: bool = False) -> tuple[str, Credentials]:
         if not re.fullmatch(r'MP_WXS_[0-9]+', book_id):
@@ -368,23 +444,42 @@ class WeReadClient:
                                params={'reviewId': book_id + '_' + article_id},
                                headers=headers, timeout=self.timeout, allow_redirects=False)
         if response.status_code == 401: raise AuthExpiredError('网页版登录状态已失效')
-        if response.status_code == 403: raise ArticleValidationError('微信读书拒绝本次原文解析: 403')
+        if response.status_code in (403, 422): raise ArticleValidationError('微信读书拒绝本次原文解析')
         if response.status_code == 429: raise RiskControlError('微信读书原文解析请求过于频繁')
         if response.status_code != 200: raise WeReadError(f'原文解析上游响应异常: {response.status_code}')
         try:
             payload = response.json()
         except ValueError:
-            payload = None
-        if isinstance(payload, dict):
-            code, message = _payload_error(payload)
+            source = response.text
+        else:
+            if not isinstance(payload, dict):
+                raise ArticleResponseError("UPSTREAM_CONTENT_SHAPE")
+            code, _ = _payload_error(payload)
             if code == -2012: raise AuthExpiredError('网页版登录状态已失效')
             if code in {-2041, -2010}: raise ArticleValidationError(f'原文解析验证未通过: {code}')
             if code: raise WeReadError(f'原文解析接口错误: {code}')
-            source = payload.get('html', '')
-        else:
-            source = response.text if payload is None else ''
-        if not isinstance(source, str): raise WeReadError('原文解析响应格式异常')
-        url = original_url_from_html(source)
+            source = payload.get("html")
+            if not isinstance(source, str):
+                raise ArticleResponseError("UPSTREAM_CONTENT_SHAPE")
+        if not source.strip():
+            raise ArticleResponseError("UPSTREAM_BODY_EMPTY")
+
+        if not has_article_body(source):
+            # A protection page can arrive as successful HTTP with an HTML body.
+            visible = BeautifulSoup(source, "html.parser").get_text(" ", strip=True)[:1000]
+            if re.search(r"操作.{0,3}频繁|访问.{0,4}频繁|请求.{0,4}频繁", visible):
+                raise RiskControlError("微信读书页面提示操作过于频繁")
+            if re.search(r"环境异常|完成验证|请进行验证|需要验证|安全验证", visible):
+                raise ArticleValidationError("微信读书页面要求验证")
+            if include_content:
+                raise ArticleResponseError("ARTICLE_BODY_MISSING")
+        try:
+            url = original_url_from_html(source)
+        except ArticleResponseError as exc:
+            if include_content:
+                raise ArticleResponseError("ARTICLE_BODY_WITHOUT_OFFICIAL_URL") from exc
+            raise
+        assert_article_account(url, book_id)
         credentials.cookies = requests.utils.dict_from_cookiejar(session.cookies)
         credentials.wrTicket = str(response.headers.get('x-wr-ticket') or credentials.wrTicket)
         credentials.wrPa = str(response.headers.get('x-wrpa-0') or credentials.wrPa)

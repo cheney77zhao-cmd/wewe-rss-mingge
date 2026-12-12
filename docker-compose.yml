@@ -25,6 +25,7 @@ services:
     ports:
       - "127.0.0.1:${WEWE_PORT:-8088}:4000"
     environment:
+      ARTICLE_TASKS_URL: http://article-tasks:8091
       DATABASE_TYPE: sqlite
       AUTH_CODE: ${AUTH_CODE:?Run init_env.py first}
       PLATFORM_URL: http://wewe-platform-local:8090
@@ -35,3 +36,17 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - ./data/wewe:/app/data
+  article-tasks:
+    build: ./archive
+    restart: unless-stopped
+    depends_on:
+      - wewe-rss
+    environment:
+      AUTH_CODE: ${AUTH_CODE:?Run init_env.py first}
+      PLATFORM_URL: http://wewe-platform-local:8090
+      TASK_REQUEST_INTERVAL: "3"
+    volumes:
+      - ./data/wewe:/wewe:ro
+      - ./data/tasks:/data
+    expose:
+      - "8091"

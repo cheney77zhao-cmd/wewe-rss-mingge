@@ -3,7 +3,7 @@ from pathlib import Path
 import re,subprocess
 root=Path(__file__).resolve().parents[1]
 if (root/'.git').is_dir():
- result=subprocess.run(['git','ls-files','-z'],cwd=root,capture_output=True,check=True)
+ result=subprocess.run(['git','ls-files','--cached','--others','--exclude-standard','-z'],cwd=root,capture_output=True,check=True)
  paths=[root/p.decode('utf-8') for p in result.stdout.split(b'\0') if p]
 else:
  paths=[p for p in root.rglob('*') if p.is_file() and not any(x in p.relative_to(root).parts for x in ['.git','node_modules','__pycache__','.venv'])]

@@ -1,3 +1,4 @@
+import { OriginalLinks } from '../feeds/original-links';
 import { INestApplication, Injectable, Logger } from '@nestjs/common';
 import { z } from 'zod';
 import { TrpcService } from '@server/trpc/trpc.service';
@@ -311,8 +312,10 @@ export class TrpcRouter {
           nextCursor = nextItem.id;
         }
 
+        const originalLinks = new OriginalLinks(this.prismaService);
+        const stored = await originalLinks.read(items);
         return {
-          items,
+          items: items.map(item => ({ ...item, ...originalLinks.describe(item, stored.get(item.id)) })),
           nextCursor,
         };
       }),

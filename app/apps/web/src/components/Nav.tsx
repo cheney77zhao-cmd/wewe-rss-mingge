@@ -23,6 +23,7 @@ const navbarItemLink = [
     href: '/accounts',
     name: '账号管理',
   },
+  { href: '/tasks', name: '任务' },
   // {
   //   href: '/settings',
   //   name: '设置',
@@ -91,7 +92,7 @@ const Nav = () => {
                 isActive={pathname.startsWith(item.href)}
                 key={item.href}
               >
-                <Link color="foreground" href={item.href}>
+                <Link color="foreground" href={item.href} data-wat-tasklink={item.name === '任务' ? '1' : undefined}>
                   {item.name}
                 </Link>
               </NavbarItem>
